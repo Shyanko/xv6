@@ -8,6 +8,7 @@
 #include "file.h"
 #include "proc.h"
 #include "defs.h"
+#include "fcntl.h"
 
 struct cpu cpus[NCPU];
 
@@ -104,10 +105,20 @@ allocproc(void)
     }
   }
   return 0;
+  
+  for(int i = 0; i < NVMA; i ++)
+  {
+    struct vma *x = &p->vmas[i];
+    if(x->used == 0) continue;
+    unvmc(x->addr, x->length, x, p, 1);
+    fileclose(x->file);
+    memset(x, 0, sizeof *x);
+  }
 
 found:
   p->pid = allocpid();
-
+  memset(p->vmas, 0, sizeof(p->vmas));
+  
   // Allocate a trapframe page.
   if((p->tf = (struct trapframe *)kalloc()) == 0){
     release(&p->lock);
@@ -226,14 +237,25 @@ userinit(void)
 int
 growproc(int n)
 {
-  uint sz;
+  uint64 sz;
   struct proc *p = myproc();
 
+  uint64 lower = TRAPFRAME;
+
+  for(int i = 0; i < NVMA; i ++)
+  {
+    if(p->vmas[i].used && p->vmas[i].addr < lower)
+      lower = p->vmas[i].addr;
+  }
   sz = p->sz;
+
   if(n > 0){
-    if((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
+    if(n + sz > lower) {    
       return -1;
     }
+    uint64 newsz = uvmalloc(p->pagetable, sz, sz + n);
+    if(newsz == 0) return -1;
+    sz = newsz;
   } else if(n < 0){
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
@@ -261,6 +283,15 @@ fork(void)
     release(&np->lock);
     return -1;
   }
+  for(int i = 0; i < NVMA; i ++)
+  {
+    np->vmas[i] = p->vmas[i];
+    if(p->vmas[i].used)
+    {
+        filedup(p->vmas[i].file);
+    }
+  }
+
   np->sz = p->sz;
 
   np->parent = p;
@@ -314,6 +345,46 @@ reparent(struct proc *p)
   }
 }
 
+int unvmc(uint64 addr, uint64 plen, struct vma* x, struct proc *p, int flg)
+{
+  if(x->flags == MAP_SHARED && (x->prot & PROT_WRITE))
+  {
+    for(uint64 pst = addr; pst < addr + plen; pst += PGSIZE)
+    {
+      uint64 pa = walkaddr(p->pagetable, pst);
+      if(pa == 0) continue;
+      uint64 fofst = x->offset + (pst - x->addr);
+      struct inode *node = x->file->ip;
+      for(uint64 done = 0; done < PGSIZE; done += BSIZE)
+      {
+        begin_op(node->dev);
+        ilock(node);
+        int len = (int)node->size - fofst - done;
+        int write = len;
+        if(len > 0)
+        {
+          if(BSIZE < len) len = BSIZE;
+          write = writei(node, 0, pa + done, fofst + done, len);
+        }
+        iunlock(node);
+        end_op(node->dev);
+        if(write != len) 
+        {
+            if(flg == 0) return -1;
+            else break;
+        }
+      }
+    }
+  }
+  for(uint64 pst = addr; pst < addr + plen; pst += PGSIZE)
+  {
+    uint64 pa = walkaddr(p->pagetable, pst);
+    if(pa == 0) continue;
+    uvmunmap(p->pagetable, pst, PGSIZE, 1);
+  }
+  return 0;
+}
+
 // Exit the current process.  Does not return.
 // An exited process remains in the zombie state
 // until its parent calls wait().
@@ -325,6 +396,15 @@ exit(int status)
   if(p == initproc)
     panic("init exiting");
 
+  for(int i = 0; i < NVMA; i ++)
+  {
+    struct vma *x = &p->vmas[i];
+    if(x->used == 0) continue;
+    unvmc(x->addr, x->length, x, p, 1);
+    fileclose(x->file);
+    memset(x, 0, sizeof *x);
+  }
+
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
     if(p->ofile[fd]){
@@ -333,7 +413,7 @@ exit(int status)
       p->ofile[fd] = 0;
     }
   }
-
+  
   begin_op(ROOTDEV);
   iput(p->cwd);
   end_op(ROOTDEV);

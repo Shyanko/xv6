@@ -15,6 +15,7 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "memlayout.h"
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -479,6 +480,137 @@ sys_pipe(void)
     fileclose(rf);
     fileclose(wf);
     return -1;
+  }
+  return 0;
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int length, prot, flags, offset;
+  struct file *fd;
+  
+
+  if(argaddr(0, &addr) < 0 ||
+    argint(1, &length) < 0 ||
+    argint(2, &prot) < 0 ||
+    argint(3, &flags) < 0 ||
+    argfd(4, 0, &fd) < 0 || 
+    argint(5, &offset) < 0)
+    return -1;
+  
+  if(addr != 0 || offset != 0 || length <= 0) 
+    return -1;
+
+  if(flags != MAP_SHARED && flags != MAP_PRIVATE)
+    return -1;
+  
+  if(prot & ~(PROT_READ | PROT_WRITE))
+    return -1;
+  
+  if(fd -> type != FD_INODE || !fd->readable)
+    return -1;
+
+  if(flags == MAP_SHARED && (prot & PROT_WRITE) && !(fd->writable))
+    return -1;
+
+  if((prot & PROT_WRITE) && !(prot & PROT_READ))
+    return -1;
+  
+  struct proc *p = myproc();
+  struct vma *area = 0;
+
+  for(int i = 0; i < NVMA; i ++)
+  {
+    if (p->vmas[i].used == 0)
+    {
+      area = &p->vmas[i];
+      break;
+    }
+  }
+  if(area == 0) return -1;
+
+  uint64 mplen = PGROUNDUP((uint64) length);
+  uint64 upper = TRAPFRAME;
+
+  for(int i = 0; i < NVMA; i ++)
+  {
+    if(p->vmas[i].used && p->vmas[i].addr < upper)
+      upper = p->vmas[i].addr;
+  }
+
+  uint64 lower = PGROUNDUP(p->sz);
+  if(mplen > upper - lower) return -1;
+
+  uint64 start = upper - mplen;
+
+  area->addr = start;
+  area->length = mplen;
+  area->prot = prot;
+  area->flags = flags;
+  area->offset = offset;
+  area->used = 1;
+  area->file = filedup(fd);
+
+  return start;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int length;
+  struct proc *p = myproc();
+  struct vma *x;
+  uint64 xl, xr; 
+
+  if(argaddr(0, &addr) < 0 ||
+  argint(1, &length) < 0)
+    return -1;
+
+  if(length <= 0) return -1;
+  if(PGROUNDDOWN(addr) != addr) return -1;
+
+  uint64 plen = PGROUNDUP((uint64) length);
+
+  int type = 0, pos = -1;
+  
+  for(int i = 0; i < NVMA; i ++)
+  {
+    x = &p->vmas[i];
+    xl = x->addr, xr = x->addr + x->length;
+    if(x->used == 0) 
+      continue;
+    if(addr >= xl && addr < xr)
+    {
+      pos = i;
+      uint64 l = addr, r = addr + plen;
+      if(plen > xr - addr)
+        return -1;
+      type = ((l == xl) | ((r == xr) << 1));
+      break;
+    }
+  }
+  if(pos < 0 || type == 0)
+    return -1;
+
+  if(unvmc(addr, plen, x, p, 0) < 0)
+    return -1;
+  if(type == 1)
+  {
+    x->addr += plen;
+    x->length -= plen;
+    x->offset += plen;
+  }
+  else if(type == 2)
+  {
+    x->length -= plen;
+  }
+  else
+  {
+    fileclose(x->file);
+    memset(x, 0, sizeof *x);
   }
   return 0;
 }

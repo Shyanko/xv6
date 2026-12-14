@@ -5,6 +5,10 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "fcntl.h"
 
 struct spinlock tickslock;
 uint ticks;
@@ -36,6 +40,64 @@ trapinithart(void)
 // handle an interrupt, exception, or system call from user space.
 // called from trampoline.S
 //
+
+int handle(struct proc *p, uint64 va, uint64 cause)
+{
+  uint64 pa = PGROUNDDOWN(va);
+  int flag = -1;
+  for(int i = 0; i < NVMA; i ++)
+  {
+    if(p->vmas[i].used == 0) continue;
+    if(va >= p->vmas[i].addr && va < p->vmas[i].addr + p->vmas[i].length)
+    {
+      flag = i;
+      break;
+    }
+  }
+
+  if(flag < 0) return -1;
+  struct vma *nw = &p->vmas[flag];
+  if(cause == 13 && !(nw->prot & PROT_READ))
+    return -1;
+  if(cause == 15 && !(nw->prot & PROT_WRITE))
+    return -1;
+  if(walkaddr(p->pagetable, pa) != 0)
+    return -1;
+
+  char *mem = kalloc();
+  if(mem == 0)
+    return -1;
+  memset(mem, 0, PGSIZE);
+
+  uint64 file_offset = nw->offset + (pa - nw->addr);
+  struct inode *inode = nw->file->ip;
+  
+  ilock(inode);
+
+  int byterd = 0;
+  if(file_offset < inode->size) 
+    byterd = readi(inode, 0, (uint64)mem, file_offset, PGSIZE);
+  iunlock(inode);
+  
+  if(byterd < 0) 
+  {
+    kfree(mem);
+    return -1;
+  }
+
+  uint prot = PTE_U;
+  if(nw->prot & PROT_READ) prot |= PTE_R;
+  if(nw->prot & PROT_WRITE) prot |= PTE_W;
+
+  if(mappages(p->pagetable, pa, PGSIZE, (uint64)mem, prot) < 0)
+  {
+    kfree(mem);
+    return -1;
+  }
+  
+  return 0;
+}
+
 void
 usertrap(void)
 {
@@ -68,6 +130,10 @@ usertrap(void)
     intr_on();
 
     syscall();
+  } else if(r_scause() == 13 || r_scause() == 15) {
+    uint64 va = r_stval();
+    if(handle(p, va, r_scause()) < 0)
+      p->killed = 1;
   } else if((which_dev = devintr()) != 0){
     // ok
   } else {
