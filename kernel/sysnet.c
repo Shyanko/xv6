@@ -75,28 +75,91 @@ sockalloc(struct file **f, uint32 raddr, uint16 lport, uint16 rport)
 bad:
   if (si)
     kfree((char*)si);
-  if (*f)
+  if (*f){
+    (*f)->type = FD_NONE;
     fileclose(*f);
+    *f = 0;
+  }
   return -1;
 }
 
-//
-// Your code here.
-//
-// Add and wire in methods to handle closing, reading,
-// and writing for network sockets.
-//
+void
+sockclose(struct sock *socket)
+{
+  acquire(&lock);
+  struct sock **link = &sockets;
+  while(*link && *link != socket)
+    link = &(*link)->next;
+  if(*link)
+    *link = socket->next;
+  release(&lock);
+
+  struct mbuf *packet;
+  while((packet = mbufq_pophead(&socket->rxq)) != 0)
+    mbuffree(packet);
+  kfree(socket);
+}
+
+int
+sockread(struct sock *socket, uint64 addr, int length)
+{
+  if(length < 0)
+    return -1;
+  if(length == 0)
+    return 0;
+
+  acquire(&socket->lock);
+  while(mbufq_empty(&socket->rxq)){
+    if(myproc()->killed){
+      release(&socket->lock);
+      return -1;
+    }
+    sleep(&socket->rxq, &socket->lock);
+  }
+  struct mbuf *packet = mbufq_pophead(&socket->rxq);
+  release(&socket->lock);
+
+  if(length > packet->len)
+    length = packet->len;
+  int result = copyout(myproc()->pagetable, addr, packet->head, length);
+  mbuffree(packet);
+  return result < 0 ? -1 : length;
+}
+
+int
+sockwrite(struct sock *socket, uint64 addr, int length)
+{
+  if(length < 0 || length > MBUF_SIZE - MBUF_DEFAULT_HEADROOM)
+    return -1;
+
+  struct mbuf *packet = mbufalloc(MBUF_DEFAULT_HEADROOM);
+  if(packet == 0)
+    return -1;
+  if(copyin(myproc()->pagetable, packet->head, addr, length) < 0){
+    mbuffree(packet);
+    return -1;
+  }
+  packet->len = length;
+  net_tx_udp(packet, socket->raddr, socket->lport, socket->rport);
+  return length;
+}
 
 // called by protocol handler layer to deliver UDP packets
 void
-sockrecvudp(struct mbuf *m, uint32 raddr, uint16 lport, uint16 rport)
+sockrecvudp(struct mbuf *packet, uint32 raddr, uint16 lport, uint16 rport)
 {
-  //
-  // Your code here.
-  //
-  // Find the socket that handles this mbuf and deliver it, waking
-  // any sleeping reader. Free the mbuf if there are no sockets
-  // registered to handle it.
-  //
-  mbuffree(m);
+  acquire(&lock);
+  for(struct sock *socket = sockets; socket; socket = socket->next){
+    if(socket->raddr == raddr && socket->lport == lport &&
+       socket->rport == rport){
+      acquire(&socket->lock);
+      mbufq_pushtail(&socket->rxq, packet);
+      wakeup(&socket->rxq);
+      release(&socket->lock);
+      release(&lock);
+      return;
+    }
+  }
+  release(&lock);
+  mbuffree(packet);
 }

@@ -93,35 +93,74 @@ e1000_init(uint32 *xregs)
 }
 
 int
-e1000_transmit(struct mbuf *m)
+e1000_transmit(struct mbuf *packet)
 {
-  //
-  // Your code here.
-  //
-  // the mbuf contains an ethernet frame; program it into
-  // the TX descriptor ring so that the e1000 sends it. Stash
-  // a pointer so that it can be freed after sending.
-  //
-  return -1;
+  acquire(&e1000_lock);
+  uint index = regs[E1000_TDT];
+  volatile struct tx_desc *descriptor = &tx_ring[index];
+  if(!(descriptor->status & E1000_TXD_STAT_DD)){
+    release(&e1000_lock);
+    return -1;
+  }
+
+  __sync_synchronize();
+  if(tx_mbufs[index])
+    mbuffree(tx_mbufs[index]);
+  tx_mbufs[index] = packet;
+  descriptor->addr = (uint64)packet->head;
+  descriptor->length = packet->len;
+  descriptor->cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+  descriptor->status = 0;
+  __sync_synchronize();
+  regs[E1000_TDT] = (index + 1) % TX_RING_SIZE;
+  release(&e1000_lock);
+  return 0;
 }
 
 static void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
-  // Check for packets that have arrived from the e1000
-  // Create and deliver an mbuf for each packet (using net_rx()).
-  //
+  for(;;){
+    acquire(&e1000_lock);
+    uint index = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+    volatile struct rx_desc *descriptor = &rx_ring[index];
+    if(!(descriptor->status & E1000_RXD_STAT_DD)){
+      release(&e1000_lock);
+      return;
+    }
+
+    __sync_synchronize();
+    struct mbuf *packet = 0;
+    if((descriptor->status & E1000_RXD_STAT_EOP) &&
+       descriptor->errors == 0 &&
+       descriptor->length >= sizeof(struct eth) &&
+       descriptor->length <= MBUF_SIZE){
+      struct mbuf *replacement = mbufalloc(0);
+      if(replacement){
+        packet = rx_mbufs[index];
+        packet->len = descriptor->length;
+        rx_mbufs[index] = replacement;
+        descriptor->addr = (uint64)replacement->head;
+      }
+    }
+    descriptor->length = 0;
+    descriptor->errors = 0;
+    descriptor->status = 0;
+    __sync_synchronize();
+    regs[E1000_RDT] = index;
+    release(&e1000_lock);
+
+    if(packet)
+      net_rx(packet);
+  }
 }
 
 void
 e1000_intr(void)
 {
-  e1000_recv();
   // tell the e1000 we've seen this interrupt;
   // without this the e1000 won't raise any
   // further interrupts.
   regs[E1000_ICR];
+  e1000_recv();
 }
