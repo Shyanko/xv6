@@ -95,3 +95,34 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+uint64
+sys_sigalarm(void)
+{
+  int interval;
+  uint64 handler;
+  struct proc *p = myproc();
+
+  if(argint(0, &interval) < 0 || argaddr(1, &handler) < 0)
+    return -1;
+  if(interval < 0)
+    return -1;
+  p->alarm_interval = interval;
+  p->alarm_handler = handler;
+  p->alarm_ticks = 0;
+  p->alarm_active = 0;
+  return 0;
+}
+
+uint64
+sys_sigreturn(void)
+{
+  struct proc *p = myproc();
+
+  if(p->alarm_active == 0)
+    return -1;
+  *p->tf = p->alarm_tf;
+  p->alarm_active = 0;
+  p->alarm_ticks = 0;
+  return p->tf->a0;
+}

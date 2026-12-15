@@ -1,0 +1,13 @@
+1. Function arguments are passed in registers a0-a7. In main's call to printf,
+   13 is the third argument, so it is held in register a2 (li a2,13).
+
+2. There is no call to f from main and no call to g from main: the compiler
+   inlined both f and g. main computes f(8)+1 directly as the constant 12
+   (li a1,12). The call to g inside f is also inlined (f just does addiw
+   a0,a0,3).
+
+3. printf is located at address 0x67a.
+
+4. Just after the jalr to printf in main, register ra contains 0x38, the
+   address of the instruction immediately following the jalr (the li a0,0
+   that prepares the exit(0) call).

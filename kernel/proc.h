@@ -101,6 +101,11 @@ struct proc {
   struct trapframe *tf;        // data page for trampoline.S
   struct context context;      // swtch() here to run process
   struct file *ofile[NOFILE];  // Open files
+  struct trapframe alarm_tf;   // saved user trapframe for alarm handler
+  int alarm_interval;          // alarm interval in ticks (0 = disabled)
+  uint64 alarm_handler;        // user alarm handler address
+  int alarm_ticks;             // ticks since last alarm
+  int alarm_active;            // alarm handler is currently running
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 };
